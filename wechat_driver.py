@@ -13,7 +13,8 @@ import threading
 import time
 from pathlib import Path
 
-from logic import Box, SearchResult, exact_candidates, normalize, parse_contacts
+from logic import (Box, SearchResult, join_name_fragments, keyword_related, normalize, parse_contacts,
+                   resolve_selected_contact)
 
 if os.name == "nt":
     try:
@@ -112,6 +113,7 @@ class WeChatDriver:
         self.rect = None
         self.last_query = ""
         self._detected_scale = None
+        self._text_copy_enabled = True
 
     def find_window(self):
         matches = []
@@ -284,8 +286,26 @@ class WeChatDriver:
         return ImageOps.expand(tight, border=max(6, round(8*s)), fill="white")
 
     def check_text_draft(self, image, content):
-        """Require the whole normalized draft to match, using two OCR scales."""
+        """Prefer the full editor text, even when the editor is scrolled."""
         from difflib import SequenceMatcher
+        self._last_text_check_method = "unconfirmed"
+        if getattr(self, "_text_copy_enabled", False):
+            result = self.editor_copy_probe("text", content)
+            self._last_copy_probe = result
+            if result == "matched":
+                self._last_text_check_method = "clipboard"
+                self._editor_copy_verified = getattr(self, "_editor_copy_verified", set()) | {"text"}
+                return True, 1.0, len(content)
+            if result == "content":
+                return False, 0.0, 0
+            # Some WeChat versions do not expose copied editor text. The
+            # editor was checked empty before this paste. Detect new visible
+            # text without requiring the entire scrolled draft to be visible.
+            if self.visible_text_after_paste(image):
+                self._last_text_check_method = "visible_content"
+                return True, 0.0, 0
+            if getattr(self, "_text_paste_baseline", None) is not None:
+                return False, 0.0, 0
         expected = normalize(content)
         tight = self.draft_ocr_image(image)
         best_score, best_length = 0.0, 0
@@ -301,13 +321,43 @@ class WeChatDriver:
                 return True, score, len(observed)
         return False, best_score, best_length
 
+    def visible_text_after_paste(self, image):
+        """Detect new dark glyphs inside the previously empty editor."""
+        import cv2
+        np = self.np
+        baseline = getattr(self, "_text_paste_baseline", None)
+        if baseline is None or image.size != baseline.size:
+            return False
+        s = self.ui_scale()
+        pad = max(2, round(3*s))
+        bounds = (pad, pad, image.width-pad, image.height-pad)
+        if bounds[2] <= pad or bounds[3] <= pad:
+            return False
+        a = np.asarray(self.without_editor_placeholder(baseline).crop(bounds).convert("L"), dtype="int16")
+        b = np.asarray(self.without_editor_placeholder(image).crop(bounds).convert("L"), dtype="int16")
+        mask = ((b < 175) & (a-b > 45)).astype("uint8")
+        count, _, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
+        ink, pieces = 0, 0
+        for x, y, w, h, area in stats[1:count]:
+            # Ignore the caret and long borders of the editor.
+            if (w <= max(2, round(3*s)) and h >= 8*s) or (w >= .65*mask.shape[1] and h <= 5*s):
+                continue
+            if area >= max(3, round(3*s*s)):
+                ink += int(area)
+                pieces += 1
+                if w >= 5*s and h >= 7*s and area >= 12*s*s:
+                    return True
+        return pieces >= 2 and ink >= 18*s*s
+
     def save_draft_diagnostic(self, content, score, length):
         # Do not save message text, contact names or screenshots.
         try:
             folder = Path(__file__).resolve().parent / "diagnostics"
             folder.mkdir(exist_ok=True)
             data = {"expected_length": len(normalize(content)), "ocr_length": length,
-                    "similarity": round(score, 3), "draft_bounds": self._draft_bounds,
+                "similarity": round(score, 3), "draft_bounds": self._draft_bounds,
+                "last_copy_probe": getattr(self, "_last_copy_probe", "not_attempted"),
+                "copy_error": getattr(self, "_last_copy_error", "none"),
                     "dpi_scale": self.ui_scale()}
             (folder / "latest-draft.json").write_text(
                 json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -399,30 +449,64 @@ class WeChatDriver:
         except OSError:
             pass
 
-    def search(self, query):
+    def copy_search_field(self):
+        """Read the focused field; a unique marker detects a failed copy."""
+        import uuid
+        import win32clipboard as cb
+        from clipboard_win import clipboard_data, clipboard_snapshot
+        marker = "wechat-search-probe-" + uuid.uuid4().hex
+        try:
+            with clipboard_data(cb.CF_UNICODETEXT, marker):
+                pass
+            before = clipboard_snapshot()
+        except Exception:
+            return None
+        if before is None or before[1] != marker:
+            return None
         self.guard()
-        self.click(self.point(0))
-        self.control.wait(.35)
-        if not self.search_has_focus(self.capture()):
-            self.save_search_diagnostic("search-field-focus")
-            raise SearchError("未确认搜索框已获得焦点，请重新校准搜索框中心。")
         self.pg.hotkey("ctrl", "a")
-        self.paste_text(query)
-        self.last_query = query
-        self.control.wait(1.1)
-        image = self.capture()
-        search_field = self.search_field(image)
+        self.pg.hotkey("ctrl", "c")
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            self.control.wait(.12)
+            snapshot = clipboard_snapshot()
+            if snapshot and snapshot[0] != before[0] and snapshot[1] not in (None, marker):
+                return snapshot[1]
+        return None
+
+    def search(self, query):
         expected = normalize(query)
-        field_matches = False
-        for factor in (1, 2):
-            boxes = self.recognize(search_field, factor=factor)
-            field_text = normalize("".join(b.text for b in sorted(boxes, key=lambda b: (b.y, b.x))))
-            if expected and expected in field_text:
-                field_matches = True
+        if not expected:
+            raise SearchError("搜索关键词为空。")
+        verified = False
+        for attempt in range(2):
+            self.guard()
+            self.click(self.point(0))
+            self.control.wait(.35)
+            if not self.search_has_focus(self.capture()):
+                self.save_search_diagnostic("search-field-focus")
+                continue
+            self.pg.hotkey("ctrl", "a")
+            self.paste_text(query)
+            self.last_query = query
+            self.control.wait(1.1 + attempt * .5)
+            copied = self.copy_search_field()
+            if copied is not None:
+                verified = normalize(copied) == expected
+            else:
+                # OCR is a fallback only when copying produced no field text.
+                field = self.search_field(self.capture())
+                for factor in (1, 2):
+                    boxes = self.recognize(field, factor=factor)
+                    field_text = normalize("".join(b.text for b in sorted(boxes, key=lambda b: (b.y, b.x))))
+                    if field_text == expected and boxes and all(b.score >= .75 for b in boxes):
+                        verified = True
+                        break
+            if verified:
                 break
-        if not field_matches:
+        if not verified:
             self.save_search_diagnostic("search-field-text")
-            raise DriverError("无法核对微信搜索框中的关键词，请检查搜索框校准。")
+            raise SearchError("无法核对搜索框关键词，已跳过此项；请检查微信搜索框或校准。")
         # Require two consistent observations to avoid stale search results.
         previous = None
         for _ in range(4):
@@ -432,38 +516,71 @@ class WeChatDriver:
             parsed = parse_contacts(boxes, query, self.ui_scale())
             signature = tuple((normalize(b.text), round(b.cy/5)) for b in parsed.candidates)
             if signature and signature == previous:
+                if parsed.reason == "结果文字识别不清":
+                    alternate = parse_contacts(self.recognize(crop, factor=2), query, self.ui_scale())
+                    original_names = {normalize(b.text) for b in parsed.candidates}
+                    alternate_names = {normalize(b.text) for b in alternate.candidates}
+                    if alternate.complete and original_names <= alternate_names:
+                        return alternate
                 return parsed
             previous = signature
             self.control.wait(.45)
         self.save_search_diagnostic("result-recognition", boxes)
         return SearchResult([], False, parsed.reason)
 
-    def open_exact(self, name):
+    def open_exact(self, name, query=None, keyword_unique=None):
+        self._header_target = None
         self._verified_editor = None
         self._uia_validated = False
         self._manual_editor = None
         self._sent_editor_handoff = None
         self._last_sent_kind = None
         try:
-            result = self.search(name)
+            result = self.search(name if query is None else query)
         except SearchError as exc:
             raise MatchError(str(exc)) from exc
-        matches = exact_candidates(result, name)
-        if not result.complete or len(matches) != 1:
-            raise MatchError(f"无法唯一确认联系人「{name}」，已跳过发送。")
-        box = matches[0]
+        keyword = normalize(query or "")
+        keyword_matches = [b for b in result.candidates if keyword_related(keyword, b.text)]
+        unique = len(keyword_matches) == 1 if keyword_unique is None else keyword_unique
+        box = resolve_selected_contact(result, name, query or "", unique)
+        if box is None:
+            reason = result.reason if not result.complete else "关键词或联系人无法唯一匹配"
+            self.save_contact_match_diagnostic(result, name, keyword, unique)
+            raise MatchError(f"无法唯一确认联系人「{name}」，{reason}，已跳过发送。")
+        # Use the keyword for the title only if both searches were unique.
+        self._header_target = (normalize(name), keyword,
+                               unique and len(keyword_matches) == 1 and keyword_related(keyword, box.text))
         _, (x, y) = self.search_region(self.capture())
         self.click((round(x+(box.x+box.right)/2), round(y+box.cy)))
         self.control.wait(.7)
         self.verify_header(name)
 
+    def save_contact_match_diagnostic(self, result, name, keyword, unique):
+        try:
+            folder = Path(__file__).resolve().parent / "diagnostics"
+            folder.mkdir(exist_ok=True)
+            data = {"complete": result.complete, "reason": result.reason,
+                    "candidate_count": len(result.candidates), "preview_keyword_unique": bool(unique),
+                    "exact_count": sum(normalize(b.text) == normalize(name) for b in result.candidates),
+                    "keyword_count": sum(bool(keyword and keyword in normalize(b.text)) for b in result.candidates)}
+            (folder / "latest-contact-match.json").write_text(
+                json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError:
+            pass
+
     def verify_header(self, name):
         image = self.capture()
         header = self.crop(image, 3, 4)
         header = header.crop((0, 0, header.width, min(header.height, round(50*self.ui_scale()))))
-        boxes = self.recognize(header)
-        if not any(b.score >= .85 and normalize(b.text) == normalize(name) for b in boxes):
-            raise DriverError(f"聊天标题无法核对为「{name}」，已停止。请检查校准或同名联系人。")
+        target = getattr(self, "_header_target", None)
+        keyword = target[1] if target and target[0] == normalize(name) and target[2] else ""
+        for factor in (1, 2):
+            boxes = self.recognize(header, factor=factor)
+            fragments = boxes + join_name_fragments(boxes, self.ui_scale())
+            if any(b.score >= .85 and (normalize(b.text) == normalize(name) or
+                   (keyword and keyword_related(keyword, b.text))) for b in fragments):
+                return
+        raise DriverError(f"聊天标题无法核对为「{name}」，已停止。请检查校准或同名联系人。")
 
     def draft_bounds(self, image):
         px, py = self.point(5)
@@ -754,6 +871,7 @@ class WeChatDriver:
         except ImportError:
             return "unknown"
         marker = "wechat-editor-probe-" + uuid4().hex
+        self._last_copy_error = "none"
         left, top, _, _ = self._draft_bounds
         s = self.ui_scale()
         selected = False
@@ -761,8 +879,11 @@ class WeChatDriver:
             with clipboard_data(cb.CF_UNICODETEXT, marker):
                 before = clipboard_snapshot()
                 if not before or before[1] != marker:
+                    self._last_copy_error = "marker_unavailable"
                     return "unknown"
-                self.click((left+round(8*s), top+round(10*s)))
+                # The calibrated editor point stays inside the editor when
+                # long text expands it upward or scrolls its contents.
+                self.click(self.point(5))
                 self.control.wait(.15)
                 self.guard()
                 self.pg.hotkey("ctrl", "a")
@@ -774,11 +895,17 @@ class WeChatDriver:
                 self.guard()
                 after = clipboard_snapshot(include_image=expected_kind == "image")
                 if not after:
+                    self._last_copy_error = "snapshot_unavailable"
                     return "unknown"
                 if after[0] == before[0] and after[1] == marker:
                     return "empty"
                 if expected_kind == "text" and after[1] is not None:
-                    return "matched" if normalize(after[1]) == normalize(expected_text or "") else "content"
+                    def line_endings(text):
+                        return text.replace("\r\n", "\n").replace("\r", "\n")
+                    return "matched" if line_endings(after[1]) == line_endings(expected_text or "") else "content"
+                if expected_kind == "text":
+                    self._last_copy_error = "text_unavailable"
+                    return "unknown"
                 if expected_kind == "image" and after[2] and clipboard_image_matches(expected_text):
                     return "matched"
                 return "content" if after[0] != before[0] else "unknown"
@@ -787,6 +914,7 @@ class WeChatDriver:
         except Exception as exc:
             if type(exc).__name__ == "FailSafeException":
                 raise
+            self._last_copy_error = type(exc).__name__
             return "unknown"
         finally:
             if selected:
@@ -898,6 +1026,7 @@ class WeChatDriver:
         self.paste_clipboard(cb.CF_DIB, stream.getvalue()[14:])
 
     def prepare(self, name, kind, content):
+        self._text_paste_baseline = None
         self.verify_header(name)
         initial = self.capture()
         bounds = self.draft_bounds(initial)
@@ -950,6 +1079,8 @@ class WeChatDriver:
         self._uia_empty_seen = getattr(self, "_last_uia_state", "unavailable") == "empty"
         self.verify_header(name)
         left, top, _, _ = self._draft_bounds
+        if kind == "text":
+            self._text_paste_baseline = baseline.copy()
         if kind == "image":
             self._image_preview_bounds = self.image_preview_bounds(initial)
             self._image_preview_before = initial.crop(self._image_preview_bounds)
@@ -1303,9 +1434,12 @@ class WeChatDriver:
         # Validate copying the actual, already-checked draft before trusting
         # an unchanged clipboard as evidence of an empty editor.
         verified = getattr(self, "_editor_copy_verified", set())
-        if kind not in verified:
+        if kind not in verified and not (kind == "text" and
+                getattr(self, "_last_text_check_method", "") == "visible_content"):
             result = self.editor_copy_probe(kind, content)
             self._last_copy_probe = result
+            if kind == "text" and result == "content":
+                raise DraftReviewNeeded("复制的文字与发送内容不同，未发送。", draft.copy())
             if result == "matched":
                 self._editor_copy_verified = verified | {kind}
             image = self.capture()

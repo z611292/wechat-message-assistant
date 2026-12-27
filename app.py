@@ -8,7 +8,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from uuid import uuid4
 
-from logic import SearchResult, normalize, parse_names
+from logic import SearchResult, keyword_related, normalize, parse_names
 from wechat_driver import Control, SearchError, WeChatDriver, load_layout
 from batch import run_batch
 from review import BatchReview, release_previews
@@ -316,22 +316,25 @@ class App:
                 self.add_row(query, "", result.reason, False, False)
                 continue
             unique = (result.complete and len(result.candidates) == 1 and
-                      normalize(query) in normalize(result.candidates[0].text))
+                      keyword_related(query, result.candidates[0].text))
             for box in result.candidates:
                 selectable = counts[normalize(box.text)] == 1
                 recent = box.section in {"最近使用", "最常使用"}
                 exact = normalize(query) == normalize(box.text)
-                state = ("最近使用，需勾选核实" if recent else
+                approximate = normalize(query) not in normalize(box.text)
+                state = ("近似关键词，需勾选" if approximate else "最近使用，需勾选核实" if recent else
                          "唯一匹配" if unique else "精确匹配，待勾选" if exact else
                          "关键词匹配，待勾选") if selectable else "同名，需设置唯一备注"
-                self.add_row(query, box.text, state, unique and selectable and not recent, selectable)
+                self.add_row(query, box.text, state, unique and selectable and not recent and not approximate,
+                             selectable, unique)
         self.preview_names = list(names)
         self.status.set("搜索完成。多个匹配已跳过，请勾选需要的联系人；无法识别时请修改关键词后重新搜索。")
 
-    def add_row(self, query, name, state, checked, selectable):
+    def add_row(self, query, name, state, checked, selectable, unique=False):
         iid = self.tree.insert("", "end", values=("☑" if checked else "☐" if selectable else "—",
                                                   query, name or "—", state))
-        self.rows[iid] = {"name": name, "checked": checked, "selectable": selectable}
+        self.rows[iid] = {"query": query, "name": name, "checked": checked, "selectable": selectable,
+                          "unique": unique}
 
     def toggle(self, event):
         if self.busy or self.tree.identify_column(event.x) != "#1":
@@ -354,12 +357,15 @@ class App:
         if self.preview_names != self.get_names():
             messagebox.showwarning("名单已变化", "请重新搜索预览。", parent=self.root)
             return
-        targets, seen = [], set()
+        targets, seen, search_queries, unique_queries = [], set(), {}, set()
         for row in self.rows.values():
             key = normalize(row["name"])
             if row["checked"] and row["selectable"] and key not in seen:
                 seen.add(key)
                 targets.append(row["name"])
+                search_queries[key] = row["query"]
+                if row["unique"]:
+                    unique_queries.add(key)
         text = self.message.get("1.0", "end-1c").strip()
         images = list(self.images)
         use_uia = self.use_uia.get()
@@ -404,7 +410,8 @@ class App:
             issues, interruption = [], ""
             try:
                 run_batch(driver, targets, kinds, control, record,
-                          lambda msg: self.events.put(("status", msg)), issues=issues)
+                          lambda msg: self.events.put(("status", msg)), issues=issues,
+                          search_queries=search_queries, unique_queries=unique_queries)
             except Exception as exc:
                 if not issues:
                     raise

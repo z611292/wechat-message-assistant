@@ -3,6 +3,7 @@ from dataclasses import dataclass, field
 from uuid import uuid4
 
 from wechat_driver import DraftReviewNeeded, MatchError, NotSentError, PendingSend
+from logic import normalize
 
 
 @dataclass
@@ -17,7 +18,8 @@ class BatchIssue:
     id: str = field(default_factory=lambda: uuid4().hex)
 
 
-def run_batch(driver, targets, kinds, control, record, progress=lambda message: None, issues=None):
+def run_batch(driver, targets, kinds, control, record, progress=lambda message: None, issues=None,
+              search_queries=None, unique_queries=None):
     if issues is None:
         issues = []
 
@@ -43,7 +45,13 @@ def run_batch(driver, targets, kinds, control, record, progress=lambda message: 
             raise
         progress(f"正在处理 {i}/{len(targets)}，待核实 {len(issues)} 项")
         try:
-            driver.open_exact(name)
+            if search_queries is None:
+                driver.open_exact(name)
+            elif unique_queries is None:
+                driver.open_exact(name, query=search_queries[normalize(name)])
+            else:
+                driver.open_exact(name, query=search_queries[normalize(name)],
+                                  keyword_unique=normalize(name) in unique_queries)
         except MatchError as exc:
             add_issue(name, "contact", None, "跳过，未点击发送", str(exc))
             continue

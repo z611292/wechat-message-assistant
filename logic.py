@@ -8,6 +8,25 @@ def normalize(value: str) -> str:
     return re.sub(r"\s+", "", unicodedata.normalize("NFKC", value)).casefold()
 
 
+def keyword_related(query: str, text: str) -> bool:
+    """Match a keyword with at most one OCR insertion, deletion or substitution."""
+    key, value = normalize(query), normalize(text)
+    if not key or not value:
+        return False
+    if key in value:
+        return True
+    if len(key) < 3:
+        return False
+    # Free leading and trailing characters allow a match inside a display name.
+    previous = [0] * (len(value) + 1)
+    for i, char in enumerate(key, 1):
+        current = [i]
+        for j, other in enumerate(value, 1):
+            current.append(min(previous[j]+1, current[j-1]+1, previous[j-1]+(char != other)))
+        previous = current
+    return min(previous) <= 1
+
+
 def parse_names(text: str) -> list[str]:
     result, seen = [], set()
     for line in text.splitlines():
@@ -114,21 +133,42 @@ def parse_contacts(boxes: list[Box], query: str = "", scale: float = 1) -> Searc
         names.extend(replace(b, section=normalize(header.text)) for b in section
                      if b.score >= .80 and normalize(b.text) not in HEADINGS
                      and 35*scale <= b.x <= 130*scale)
-    matching = [b for b in names if normalize(query) and normalize(query) in normalize(b.text)]
+    matching = [b for b in names if keyword_related(query, b.text)]
     if query and not matching:
         return SearchResult(names[:3], False, "显示名称需手动确认")
     if matching:
         key = normalize(query)
         names = sorted(matching, key=lambda b: (
-            0 if normalize(b.text) == key else 1 if normalize(b.text).startswith(key) else 2,
+            0 if normalize(b.text) == key else 1 if normalize(b.text).startswith(key) else
+            2 if key in normalize(b.text) else 3,
             b.cy))
     return SearchResult(names, bool(names) and not truncated and not uncertain,
-                        "结果可能不完整" if truncated or uncertain else
+                        "结果可能不完整" if truncated else "结果文字识别不清" if uncertain else
                         ("已识别" if names else "未识别到联系人"))
 
 
 def exact_candidates(result: SearchResult, name: str) -> list[Box]:
     return [b for b in result.candidates if normalize(b.text) == normalize(name)]
+
+
+def resolve_selected_contact(result: SearchResult, name: str, query: str,
+                             keyword_unique: bool) -> Box | None:
+    """Allow OCR differences outside a keyword only for a unique search."""
+    if not result.complete:
+        return None
+    exact = exact_candidates(result, name)
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1:
+        return None
+    key = normalize(query)
+    if not keyword_unique or not key or not keyword_related(key, name):
+        return None
+    if len(result.candidates) == 1:
+        candidate = result.candidates[0]
+        if candidate.score >= .85 and keyword_related(key, candidate.text):
+            return candidate
+    return None
 
 
 def unique_targets(names: list[str]) -> list[str]:

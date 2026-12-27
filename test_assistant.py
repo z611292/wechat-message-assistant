@@ -133,15 +133,15 @@ class ContactTests(unittest.TestCase):
 
     def test_recent_and_contact_matches_are_both_listed(self):
         items = [
-            box("最常使用", 0, 20), box("王明", 35, 75),
+            box("最常使用", 0, 20), box("张嘉城", 35, 75),
             box("联系人", 80, 20),
-            Box("王明", .99, 75, 115, 120, 133),
+            Box("张嘉城", .99, 75, 115, 120, 133),
             Box("大", .98, 121, 114, 136, 132),
-            box("群聊", 160, 20), box("王明群", 190, 75),
+            box("群聊", 160, 20), box("张嘉城群", 190, 75),
         ]
-        result = parse_contacts(items, "王明")
+        result = parse_contacts(items, "张嘉城")
         self.assertTrue(result.complete)
-        self.assertEqual([b.text for b in result.candidates], ["王明", "王明大"])
+        self.assertEqual([b.text for b in result.candidates], ["张嘉城", "张嘉城大"])
         self.assertEqual([b.section for b in result.candidates], ["最常使用", "联系人"])
 
     def test_recent_only_does_not_include_groups(self):
@@ -164,11 +164,11 @@ class ContactTests(unittest.TestCase):
 
     def test_old_crop_and_background_text(self):
         result = parse_contacts([
-            box("联系人", 15, 19), box("李明", 62, 65),
-            box("群聊", 111, 18), box("李明群", 150, 65),
-            box("其他联系人", 220, 65)], "李明")
+            box("联系人", 15, 19), box("张嘉豪", 62, 65),
+            box("群聊", 111, 18), box("张嘉豪群", 150, 65),
+            box("其他联系人", 220, 65)], "张嘉豪")
         self.assertTrue(result.complete)
-        self.assertEqual([b.text for b in result.candidates], ["李明"])
+        self.assertEqual([b.text for b in result.candidates], ["张嘉豪"])
 
     def test_unmatched_display_name_requires_review(self):
         result = parse_contacts([box("联系人", 15, 19), box("张三", 62, 65)],
@@ -705,15 +705,15 @@ class ContactTests(unittest.TestCase):
         draw.rectangle((74, 71, 393, 425), fill="#f5f5f5")
         draw.rectangle((74, 103, 393, 165), fill="#e8e8e8")
         draw.text((84, 81), "联系人", font=font, fill="#777777")
-        draw.text((128, 127), "李明", font=font, fill="#00a66b")
+        draw.text((128, 127), "张嘉豪", font=font, fill="#00a66b")
         draw.text((84, 177), "群聊", font=font, fill="#777777")
         draw.text((128, 217), "家人", font=font, fill="#222222")
         crop, _ = driver.search_region(image)
         boxes = driver.recognize(crop)
-        result = parse_contacts(boxes, "李明")
+        result = parse_contacts(boxes, "张嘉豪")
         import json
         diagnostic = json.dumps([(b.text, round(b.score, 2), round(b.x), round(b.y)) for b in boxes])
-        self.assertEqual([b.text for b in result.candidates], ["李明"], diagnostic)
+        self.assertEqual([b.text for b in result.candidates], ["张嘉豪"], diagnostic)
         self.assertTrue(result.complete)
 
     def test_preview_selections(self):
@@ -980,6 +980,7 @@ class ClipboardProbeTests(unittest.TestCase):
         driver = WeChatDriver.__new__(WeChatDriver)
         driver._draft_bounds = (100, 200, 600, 280)
         driver.ui_scale = lambda: 1
+        driver.point = lambda index: (120, 220)
         driver.control = FakeControl()
         driver.pg = MagicMock()
         driver.click = MagicMock()
